@@ -80,15 +80,15 @@ fun JulesMobileApp(
     initialSessionId: String? = null
 ) {
     val activeKey by viewModel.activeApiKey.collectAsState()
-    val sessions by viewModel.sessions.collectAsState()
-    val prefs by viewModel.preferences.collectAsState()
+    val activeUsage by viewModel.activeKeyUsage.collectAsState()
+    val settings by viewModel.settings.collectAsState()
     val snackbarMsg by viewModel.snackbarMessage.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val baseContext = LocalContext.current
-    val messageContext = remember(baseContext, prefs["app_language"]) {
+    val messageContext = remember(baseContext, settings.appLanguage) {
         JulesLocaleManager.createLocalizedContext(
             baseContext,
-            JulesLocaleManager.resolveLocale(prefs["app_language"], JulesLocaleManager.configurationLocale(baseContext.resources.configuration))
+            JulesLocaleManager.resolveLocale(settings.appLanguage, JulesLocaleManager.configurationLocale(baseContext.resources.configuration))
         ).first
     }
 
@@ -104,13 +104,8 @@ fun JulesMobileApp(
         if (activeKey != null && openedSessionId != null) viewModel.openSession(openedSessionId!!)
     }
 
-    val currentTier = remember(activeKey, prefs) {
-        JulesViewModel.getTierLimits(activeKey?.planTier?.ifBlank { prefs["jules_plan_tier"] } ?: prefs["jules_plan_tier"])
-    }
-    val used24h = remember(sessions) {
-        JulesViewModel.countRolling24hSessions(sessions)
-    }
-    val remainingDaily = (currentTier.dailyLimit - used24h).coerceAtLeast(0)
+    val currentTier = activeUsage?.tier ?: com.jules.code.domain.JulesCatalog.getTierLimits(activeKey?.planTier)
+    val remainingDaily = activeUsage?.remainingDaily ?: currentTier.dailyLimit
 
     LaunchedEffect(initialSessionId) {
         if (!initialSessionId.isNullOrBlank()) {
@@ -128,7 +123,7 @@ fun JulesMobileApp(
     }
 
     // 첫 실행 시 저장된 활성 API 키가 없으면 즉시 온보딩 화면 노출
-    ProvideJulesLocalization(langPref = prefs["app_language"]) {
+    ProvideJulesLocalization(langPref = settings.appLanguage) {
         PlayUpdateHost(updates)
         if (activeKey == null) {
             Scaffold(

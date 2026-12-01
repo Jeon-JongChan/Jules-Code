@@ -336,4 +336,9 @@ Refresh the activity to load it."</string>
     <string name="update_later">"Later"</string>
     <string name="update_consent_description">"Update to the new version through Google Play? Follow the Google Play confirmation screen to continue."</string>
     <string name="update_restart_description">"The update has downloaded. Restart the app to install it when you are ready."</string>
+    <string name="service_notice_readonly_title">"Jules Read-Only Period (Nov 11 – Dec 31, 2026)"</string>
+    <string name="service_notice_readonly_body">"Google announced the Jules wind-down. Active sessions ended on Nov 11, 2026, and the service runs in read-only mode until Dec 31, 2026. You can still review history and export patches."</string>
+    <string name="service_notice_sunset_title">"Jules Service Ended (Dec 31, 2026)"</string>
+    <string name="service_notice_sunset_body">"Google Jules completed its wind-down on Dec 31, 2026. Locally cached sessions and demo mode remain available."</string>
+    <string name="service_notice_changelog_btn">"View Official Notice"</string>
 </resources>

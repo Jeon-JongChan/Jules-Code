@@ -31,11 +31,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jules.code.R
+import com.jules.code.data.local.AppPreferencesStore
 import com.jules.code.data.local.CachedSourceEntity
+import com.jules.code.domain.JulesCatalog
+import com.jules.code.domain.SessionDomainPolicy
 import com.jules.code.ui.JulesLocaleManager
 import com.jules.code.ui.JulesViewModel
 import com.jules.code.ui.theme.*
 import com.jules.code.ui.JulesBrowserUtils
+import kotlinx.coroutines.delay
 
 /**
  * 전체 코딩 세션을 검색어 및 상태(진행중, 승인대기, 완료, 실패)별로 필터링하고 관리하는 화면입니다.
@@ -49,23 +53,30 @@ fun SessionsListScreen(
     val sessions by viewModel.sessions.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
     var stateFilter by remember { mutableStateOf("ALL") }
-    val nowMillis = System.currentTimeMillis()
+    // 매 리컴포지션마다 System.currentTimeMillis()로 remember가 무력화되지 않도록 30초 주기로 기준 시각을 갱신합니다.
+    val nowMillis by produceState(initialValue = System.currentTimeMillis()) {
+        while (true) {
+            delay(30_000L)
+            value = System.currentTimeMillis()
+        }
+    }
     val stalledCount = remember(sessions, nowMillis) {
-        sessions.count { JulesViewModel.isCachedSessionStalled(it, nowMillis) }
+        sessions.count { SessionDomainPolicy.isCachedSessionStalled(it, nowMillis) }
     }
 
     val filtered = remember(sessions, searchQuery, stateFilter, nowMillis) {
         sessions.filter { s ->
+            val parsedState = SessionDomainPolicy.SessionState.fromRaw(s.state)
             val matchesQuery = searchQuery.isBlank() ||
                 s.title.contains(searchQuery, ignoreCase = true) ||
                 s.prompt.contains(searchQuery, ignoreCase = true) ||
                 s.repoDisplay.contains(searchQuery, ignoreCase = true)
             val matchesState = when (stateFilter) {
-                "STALLED" -> JulesViewModel.isCachedSessionStalled(s, nowMillis)
-                "ACTIVE" -> s.state.uppercase() in listOf("QUEUED", "PLANNING", "IN_PROGRESS")
-                "APPROVAL" -> s.state.uppercase() in listOf("AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK")
-                "COMPLETED" -> s.state.equals("COMPLETED", ignoreCase = true)
-                "FAILED" -> s.state.equals("FAILED", ignoreCase = true)
+                "STALLED" -> SessionDomainPolicy.isCachedSessionStalled(s, nowMillis)
+                "ACTIVE" -> parsedState.isWorking
+                "APPROVAL" -> parsedState.isAwaitingUser
+                "COMPLETED" -> parsedState == SessionDomainPolicy.SessionState.COMPLETED
+                "FAILED" -> parsedState == SessionDomainPolicy.SessionState.FAILED
                 else -> true
             }
             matchesQuery && matchesState
@@ -171,10 +182,12 @@ fun SourcesScreen(viewModel: JulesViewModel) {
 
     // 저장소별 Environment Setup Script / Env Vars / Repository Memory 설정 다이얼로그 (Jules 웹 Repo Configuration 대응)
     configTargetSource?.let { target ->
-        val repoSlug = "${target.owner}_${target.repo}".lowercase(java.util.Locale.ROOT)
-        var scriptText by remember(target.name) { mutableStateOf(prefs["env_script_$repoSlug"] ?: "") }
-        var envVarsText by remember(target.name) { mutableStateOf(prefs["env_vars_$repoSlug"] ?: "") }
-        var memoryText by remember(target.name) { mutableStateOf(prefs["repo_memory_$repoSlug"] ?: "") }
+        val existingNotes = remember(target.name, prefs) {
+            AppPreferencesStore.repoNotes(prefs, target.owner, target.repo)
+        }
+        var scriptText by remember(target.name) { mutableStateOf(existingNotes.setupScript) }
+        var envVarsText by remember(target.name) { mutableStateOf(existingNotes.envVars) }
+        var memoryText by remember(target.name) { mutableStateOf(existingNotes.memory) }
 
         AlertDialog(
             onDismissRequest = { configTargetSource = null },
@@ -224,10 +237,15 @@ fun SourcesScreen(viewModel: JulesViewModel) {
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.updatePreference("env_script_$repoSlug", scriptText.trim())
-                        viewModel.updatePreference("env_vars_$repoSlug", envVarsText.trim())
-                        viewModel.updatePreference("repo_memory_$repoSlug", memoryText.trim())
-                        viewModel.showMessage(R.string.ui_repository_saved, "${target.owner}/${target.repo}")
+                        viewModel.saveRepoNotes(
+                            owner = target.owner,
+                            repo = target.repo,
+                            notes = AppPreferencesStore.RepoNotes(
+                                setupScript = scriptText,
+                                envVars = envVarsText,
+                                memory = memoryText
+                            )
+                        )
                         configTargetSource = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = JulesBrandPurple, contentColor = Color.White)
@@ -286,7 +304,7 @@ fun SourcesScreen(viewModel: JulesViewModel) {
 
                     OutlinedButton(
                         onClick = {
-                            JulesBrowserUtils.openUrlInDefaultBrowser(context, "https://github.com/apps/google-labs-jules/installations/new")
+                            JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.GITHUB_APP_INSTALL_URL)
                         },
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, JulesBorderBright),
@@ -332,10 +350,7 @@ fun SourcesScreen(viewModel: JulesViewModel) {
             }
         } else {
             items(filteredSources, key = { it.name }) { src ->
-                val repoSlug = "${src.owner}_${src.repo}".lowercase(java.util.Locale.ROOT)
-                val hasConfiguredEnv = !prefs["env_script_$repoSlug"].isNullOrBlank() ||
-                    !prefs["env_vars_$repoSlug"].isNullOrBlank() ||
-                    !prefs["repo_memory_$repoSlug"].isNullOrBlank()
+                val hasConfiguredEnv = AppPreferencesStore.repoNotes(prefs, src.owner, src.repo).isConfigured
                 SourceItemCard(
                     source = src,
                     hasConfiguredEnv = hasConfiguredEnv,
@@ -356,8 +371,8 @@ private fun SourceItemCard(
     onConfigureEnv: () -> Unit
 ) {
     val context = LocalContext.current
-    val branches = remember(source.branchesCsv) {
-        source.branchesCsv.split(",").filter { it.isNotBlank() }
+    val branches = remember(source.branchesCsv, source.defaultBranch) {
+        SessionDomainPolicy.branchList(source)
     }
 
     Surface(
@@ -511,27 +526,25 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
     val context = LocalContext.current
     val apiKeys by viewModel.apiKeys.collectAsState()
     val activeKey by viewModel.activeApiKey.collectAsState()
+    val activeUsage by viewModel.activeKeyUsage.collectAsState()
     val apiKeyUsages by viewModel.apiKeyUsages.collectAsState()
     val apiKeySyncStatuses by viewModel.apiKeySyncStatuses.collectAsState()
-    val sessions by viewModel.sessions.collectAsState()
     val prefs by viewModel.preferences.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+    val servicePhase = remember { JulesCatalog.servicePhase() }
 
     var newLabel by remember { mutableStateOf("") }
     var newKey by remember { mutableStateOf("") }
     var showNewKey by remember { mutableStateOf(false) }
 
-    val commitAuthorMode = prefs["commit_author_mode"] ?: "CO_AUTHORED"
-    val selectedLangCode = prefs["app_language"] ?: "SYSTEM"
+    val commitAuthorMode = settings.commitAuthorMode
+    val selectedLangCode = settings.appLanguage
     var languageMenuExpanded by remember { mutableStateOf(false) }
-    val selectedModelCode = prefs["jules_model_id"] ?: "GEMINI_3_1_PRO"
-    val notifyOnDone = (prefs["notify_on_session_event"] ?: "true") == "true"
-    val selectedTierCode = activeKey?.planTier?.ifBlank { prefs["jules_plan_tier"] ?: "FREE" }
-        ?: prefs["jules_plan_tier"] ?: "FREE"
-    val currentTier = remember(selectedTierCode) { JulesViewModel.getTierLimits(selectedTierCode) }
-    val used24h = remember(sessions) { JulesViewModel.countRolling24hSessions(sessions) }
-    val remainingDaily = (currentTier.dailyLimit - used24h).coerceAtLeast(0)
-    val concurrentUsed = remember(sessions) { JulesViewModel.countConcurrentActiveSessions(sessions) }
-    val remainingConcurrent = (currentTier.concurrentLimit - concurrentUsed).coerceAtLeast(0)
+    val selectedModelCode = settings.preferredModel.id
+    val notifyOnDone = settings.notifyOnSessionEvent
+    val currentTier = activeUsage?.tier ?: JulesCatalog.getTierLimits(activeKey?.planTier)
+    val remainingDaily = activeUsage?.remainingDaily ?: currentTier.dailyLimit
+    val remainingConcurrent = activeUsage?.remainingConcurrent ?: currentTier.concurrentLimit
 
     LazyColumn(
         modifier = Modifier
@@ -663,7 +676,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                         color = JulesTextPrimary
                     )
 
-                    JulesViewModel.PLAN_TIERS.forEach { tier ->
+                    JulesCatalog.PLAN_TIERS.forEach { tier ->
                         val isSelected = tier.code == currentTier.code
                         val tierLabel = when (tier.code) {
                             "PRO" -> stringResource(R.string.tier_pro_label)
@@ -676,7 +689,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                             border = BorderStroke(1.dp, if (isSelected) JulesBrandPurple else JulesBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { viewModel.updatePreference("jules_plan_tier", tier.code) }
+                                .clickable { viewModel.setActiveKeyTier(tier.code) }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -684,7 +697,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                             ) {
                                 RadioButton(
                                     selected = isSelected,
-                                    onClick = { viewModel.updatePreference("jules_plan_tier", tier.code) }
+                                    onClick = { viewModel.setActiveKeyTier(tier.code) }
                                 )
                                 Text(
                                     text = tierLabel,
@@ -732,7 +745,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                         }
                     }
 
-                    JulesViewModel.AVAILABLE_MODELS.forEach { m ->
+                    JulesCatalog.AVAILABLE_MODELS.forEach { m ->
                         val isSelected = m.id == selectedModelCode
                         Surface(
                             color = if (isSelected) JulesBrandPurple.copy(alpha = 0.16f) else JulesSurfaceElevated,
@@ -740,7 +753,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                             border = BorderStroke(1.dp, if (isSelected) JulesBrandPurple else JulesBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { viewModel.updatePreference("jules_model_id", m.id) }
+                                .clickable { viewModel.updatePreference(AppPreferencesStore.Keys.MODEL_ID, m.id) }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -748,7 +761,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                             ) {
                                 RadioButton(
                                     selected = isSelected,
-                                    onClick = { viewModel.updatePreference("jules_model_id", m.id) }
+                                    onClick = { viewModel.updatePreference(AppPreferencesStore.Keys.MODEL_ID, m.id) }
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(
@@ -778,7 +791,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                                         }
                                     }
                                     Text(
-                                        text = if (m.id == "GEMINI_3_1_PRO") {
+                                        text = if (m.id == JulesCatalog.MODEL_GEMINI_3_1_PRO) {
                                             stringResource(R.string.model_31_pro_desc)
                                         } else {
                                             stringResource(R.string.model_36_flash_desc)
@@ -990,12 +1003,7 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
                                                 shape = RoundedCornerShape(4.dp),
                                                 border = BorderStroke(1.dp, JulesBrandPurple.copy(alpha = 0.5f)),
                                                 modifier = Modifier.clickable {
-                                                    val next = when (itemTier.code) {
-                                                        "FREE" -> "PRO"
-                                                        "PRO" -> "ULTRA"
-                                                        else -> "FREE"
-                                                    }
-                                                    viewModel.updateApiKeyTier(item.id, next)
+                                                    viewModel.cycleApiKeyTier(item.id, itemTier.code)
                                                 }
                                             ) {
                                                 Text(
@@ -1121,42 +1129,52 @@ fun SettingsScreen(viewModel: JulesViewModel, updates: com.jules.code.ui.updates
             }
         }
 
-        // 4. 웹 콘솔 바로가기
+        // 4. 웹 콘솔 바로가기 및 공식 서비스 상태 안내
         item {
-            Surface(
-                color = JulesSurface,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, JulesBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.settings_web_console_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (servicePhase != JulesCatalog.ServicePhase.ACTIVE) {
+                    JulesServiceNoticeBanner(
+                        phase = servicePhase,
+                        onOpenNotice = {
+                            JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.CHANGELOG_URL)
+                        }
                     )
-                    Text(stringResource(R.string.jules_web_features_desc), style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = {
-                        JulesBrowserUtils.openUrlInDefaultBrowser(context, "https://jules.google.com")
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.jules_web_features))
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            JulesBrowserUtils.openUrlInDefaultBrowser(context, "https://jules.google.com/settings")
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, JulesBorderBright),
-                        modifier = Modifier.fillMaxWidth()
+                }
+                Surface(
+                    color = JulesSurface,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, JulesBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_open_web_btn), fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = stringResource(R.string.settings_web_console_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(stringResource(R.string.jules_web_features_desc), style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = {
+                            JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.WEB_CONSOLE_URL)
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.jules_web_features))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.WEB_SETTINGS_URL)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, JulesBorderBright),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.settings_open_web_btn), fontFamily = FontFamily.Monospace)
+                        }
                     }
                 }
             }

@@ -336,4 +336,9 @@
     <string name="update_later">"稍后"</string>
     <string name="update_consent_description">"是否通过 Google Play 更新到新版本？请按照 Google Play 确认页面的提示继续操作。"</string>
     <string name="update_restart_description">"更新已下载完成，请在准备好后重启应用以安装更新。"</string>
+    <string name="service_notice_readonly_title">"Jules 只读期通知（2026/11/11 – 12/31）"</string>
+    <string name="service_notice_readonly_body">"Google 已宣布逐步关停 Jules。活跃会话于 2026 年 11 月 11 日结束，服务将保持只读模式至 2026 年 12 月 31 日。您仍可查看历史记录和导出补丁。"</string>
+    <string name="service_notice_sunset_title">"Jules 服务已停止（2026/12/31）"</string>
+    <string name="service_notice_sunset_body">"Google Jules 已于 2026 年 12 月 31 日正式停止服务。本地缓存会话和演示模式仍可使用。"</string>
+    <string name="service_notice_changelog_btn">"查看官方公告"</string>
 </resources>

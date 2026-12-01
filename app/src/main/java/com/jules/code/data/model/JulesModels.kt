@@ -110,8 +110,8 @@ data class JulesSession(
         get() = sourceContext?.source
             ?.removePrefix("sources/github/")
             ?.removePrefix("sources/")
-            ?.ifBlank { "Repoless (Cloud VM)" }
-            ?: "Repoless (Cloud VM)"
+            ?.ifBlank { com.jules.code.domain.SessionDomainPolicy.REPOLESS_DISPLAY_LABEL }
+            ?: com.jules.code.domain.SessionDomainPolicy.REPOLESS_DISPLAY_LABEL
 
     /**
      * 시작 브랜치 이름을 반환합니다.
@@ -125,10 +125,7 @@ data class JulesSession(
      * 해당 세션이 현재 실행 중이거나 피드백/계획 승인 대기 등 활성(Live) 상태인지 여부를 반환합니다.
      */
     val isAlive: Boolean
-        get() = when (state.uppercase()) {
-            "IN_PROGRESS", "PLANNING", "QUEUED", "AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK" -> true
-            else -> false
-        }
+        get() = com.jules.code.domain.SessionDomainPolicy.SessionState.fromRaw(state).isAlive
 }
 
 /**

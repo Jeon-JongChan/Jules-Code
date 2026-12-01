@@ -84,9 +84,7 @@ object JulesBrowserUtils {
      */
     fun openGitHubRepo(context: Context, repoFullName: String): Boolean {
         val cleanRepo = repoFullName.removePrefix("sources/github/").removePrefix("sources/").trim()
-        if (cleanRepo.isEmpty() || cleanRepo.equals("repoless", ignoreCase = true) ||
-            cleanRepo.contains("repoless", ignoreCase = true)
-        ) {
+        if (com.jules.code.domain.SessionDomainPolicy.isRepoless(cleanRepo)) {
             return false
         }
         return openUrlInDefaultBrowser(context, "https://github.com/$cleanRepo")

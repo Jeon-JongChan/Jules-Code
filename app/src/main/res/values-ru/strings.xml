@@ -336,4 +336,9 @@
     <string name="update_later">"Позже"</string>
     <string name="update_consent_description">"Обновить приложение до новой версии через Google Play? Для продолжения следуйте указаниям на экране подтверждения."</string>
     <string name="update_restart_description">"Обновление загружено. Перезапустите приложение для установки, когда будете готовы."</string>
+    <string name="service_notice_readonly_title">"Режим только чтения Jules (11 ноя – 31 дек 2026)"</string>
+    <string name="service_notice_readonly_body">"Google объявила о закрытии Jules. Активные сессии завершились 11 ноября 2026 года, сервис работает в режиме только чтения до 31 декабря 2026 года."</string>
+    <string name="service_notice_sunset_title">"Сервис Jules закрыт (31 дек 2026)"</string>
+    <string name="service_notice_sunset_body">"Google Jules завершил работу 31 декабря 2026 года. Локально кэшированные сессии и демо-режим по-прежнему доступны."</string>
+    <string name="service_notice_changelog_btn">"Открыть официальное уведомление"</string>
 </resources>

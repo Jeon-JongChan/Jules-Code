@@ -9,10 +9,12 @@ import androidx.lifecycle.viewModelScope
 import com.jules.code.data.local.*
 import com.jules.code.data.model.*
 import com.jules.code.data.remote.JulesApiClient
+import com.jules.code.data.remote.JulesGateway
+import com.jules.code.data.remote.RemoteJulesGateway
+import com.jules.code.domain.JulesCatalog
+import com.jules.code.domain.SessionDomainPolicy
 import com.jules.code.ui.timeline.SessionTimelineStore
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -20,22 +22,23 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.serialization.encodeToString
 
 /** 키별 조회 상태를 구분하여 실패를 세션 0개로 오인하지 않게 합니다. */
 data class ApiKeySyncStatus(val loading: Boolean = false, val error: String? = null, val updatedAt: Long? = null)
 
 /**
- * Jules 앱의 전체 상태와 비즈니스 로직을 관리하는 메인 ViewModel입니다.
- * API 키별 작업 소모량 분리 집계, 세션 무응답/스턱(Stalled) 자동 진단 및 복구 액션,
- * 세션/소스 동기화, 계획 승인, 메시지 전송, 데모 모드, 스케줄 템플릿을 통합 처리합니다.
+ * Jules 앱의 화면 상태 조정과 유스케이스 오케스트레이션을 담당하는 메인 ViewModel입니다.
+ * 모델·요금제·서비스 단계(`JulesCatalog`), 세션 도메인 규칙(`SessionDomainPolicy`),
+ * 설정(`AppPreferencesStore`), 타임라인 캐시(`SessionTimelineStore`), 원격 호출(`JulesGateway`)을
+ * 각 단일 소유자(SPM) 모듈에 위임하여 조합합니다.
  */
 class JulesViewModel(
     private val dao: JulesDao,
-    private val api: JulesApiClient = JulesApiClient()
+    private val gateway: JulesGateway = RemoteJulesGateway(JulesApiClient())
 ) : ViewModel() {
+
+    /** 기존 `JulesApiClient` 직접 주입 호출부와의 호환을 위한 보조 생성자입니다. */
+    constructor(dao: JulesDao, api: JulesApiClient) : this(dao, RemoteJulesGateway(api))
 
     private val _apiKeySyncStatuses = MutableStateFlow<Map<Long, ApiKeySyncStatus>>(emptyMap())
     /** API 키별 목록 조회 진행 상태 및 마지막 성공 시각입니다. */
@@ -67,10 +70,15 @@ class JulesViewModel(
     val templates: StateFlow<List<ScheduledTemplateEntity>> = dao.observeTemplates()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 앱 전역 설정 맵 */
+    /** 앱 전역 설정 원시 맵 */
     val preferences: StateFlow<Map<String, String>> = dao.observePreferences()
         .map { list -> list.associate { it.prefKey to it.prefValue } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** 타입 안전 불변 앱 설정 스냅샷 (언어·모델·기본 요청 문구·알림 단일 원천) */
+    val settings: StateFlow<AppPreferencesStore.AppSettings> = preferences
+        .map { AppPreferencesStore.snapshot(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferencesStore.AppSettings())
 
     /** 각 API 키별 작업 소모량(일일 사용량, 동시 실행 슬롯, 완료/진행/응답지연 통계) 실시간 맵 */
     val apiKeyUsages: StateFlow<Map<Long, ApiKeyUsageSummary>> = combine(
@@ -78,15 +86,20 @@ class JulesViewModel(
         allSessions,
         preferences
     ) { keys, allSess, prefs ->
-        val fallbackTier = prefs["jules_plan_tier"] ?: "FREE"
+        val fallbackTier = prefs[AppPreferencesStore.Keys.LEGACY_PLAN_TIER] ?: "FREE"
         val sessionsByKey = allSess.groupBy { it.apiKeyId }
         keys.associate { keyEntity ->
             val keySessions = sessionsByKey[keyEntity.id].orEmpty() +
                 if (keyEntity.isActive) sessionsByKey[0L].orEmpty() else emptyList()
             val tierCode = keyEntity.planTier.ifBlank { fallbackTier }
-            keyEntity.id to computeApiKeyUsage(keyEntity, keySessions, tierCode)
+            keyEntity.id to SessionDomainPolicy.computeApiKeyUsage(keyEntity, keySessions, tierCode)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** 현재 활성 API 키의 실시간 할당량 요약(화면별 중복 계산 제거용 단일 투영) */
+    val activeKeyUsage: StateFlow<ApiKeyUsageSummary?> = combine(activeApiKey, apiKeyUsages) { active, usages ->
+        active?.let { usages[it.id] }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     /** 현재 선택된 상세 세션 ID */
     private val _selectedSessionId = MutableStateFlow<String?>(null)
@@ -109,14 +122,6 @@ class JulesViewModel(
     private val _activityErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     /** 개별 활동 조회 실패를 해당 항목에서 다시 시도할 수 있게 합니다. */
     val activityErrors = _activityErrors.asStateFlow()
-    /** 여러 항목을 연속으로 펼쳐도 큰 원문 다운로드는 최대 두 개만 동시 실행합니다. */
-    private val activityLoadSemaphore = Semaphore(2)
-    private val loadedActivities = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<String, JulesActivity>(8, 0.75f, true) {
-            /** 원문은 파일에 두고 최근 8개 활동의 작은 메타데이터만 유지합니다. */
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JulesActivity>?): Boolean = size > 8
-        }
-    )
 
     /** 로딩 상태 표시 플래그 */
     private val _isLoading = MutableStateFlow(false)
@@ -137,8 +142,9 @@ class JulesViewModel(
 
     private var pollingJob: Job? = null
     private var refreshJob: Job? = null
-    /** 삭제·캐시 상한·낙관적 병합 규칙은 타임라인 상태 소유자가 관리합니다. */
-    private val timeline = SessionTimelineStore(dao, api.json)
+    private var lastActiveKeyId: Long? = null
+    /** 삭제·캐시 상한·단건 상세 LRU·증분 병합·낙관적 병합 규칙은 타임라인 상태 소유자가 관리합니다. */
+    private val timeline = SessionTimelineStore(dao, gateway.json)
     private val _deletingSessionIds = MutableStateFlow<Set<String>>(emptySet())
     /** 삭제 요청 중인 세션의 중복 실행과 버튼 조작을 막습니다. */
     val deletingSessionIds: StateFlow<Set<String>> = _deletingSessionIds.asStateFlow()
@@ -150,14 +156,15 @@ class JulesViewModel(
                 seedDefaultTemplates()
             }
         }
-        // 활성 API 키 변경 시 자동으로 세션 및 소스 목록 동기화
+        // 활성 API 키 변경 시 이전 키의 단건 상세 캐시를 정리하고 새 키의 세션·소스를 동기화합니다.
         viewModelScope.launch {
             activeApiKey.map { it?.id to it?.apiKey }.distinctUntilChanged().collectLatest { (id, key) ->
+                lastActiveKeyId?.takeIf { it != id }?.let { previousId ->
+                    timeline.clearDetailsForKey(previousId)
+                }
+                lastActiveKeyId = id
                 refreshJob?.cancel()
                 closeSession()
-                _selectedSessionId.value = null
-                _selectedSessionDetail.value = null
-                _activities.value = emptyList()
                 dao.clearSources()
                 if (id != null && !key.isNullOrBlank()) {
                     refreshAll()
@@ -194,7 +201,10 @@ class JulesViewModel(
             showMessage(R.string.message_key_required)
             return
         }
-        val resolvedTier = tierCode ?: preferences.value["jules_plan_tier"] ?: "FREE"
+        val resolvedTier = JulesCatalog.getTierLimits(
+            tierCode ?: activeApiKey.value?.planTier?.ifBlank { null }
+                ?: preferences.value[AppPreferencesStore.Keys.LEGACY_PLAN_TIER]
+        ).code
         viewModelScope.launch {
             dao.saveAndActivateApiKey(label.ifBlank { "Jules API Key" }, trimmed, resolvedTier)
             showMessage(R.string.message_key_saved)
@@ -202,27 +212,36 @@ class JulesViewModel(
     }
 
     /**
-     * 특정 API 키 프로필의 요금제 티어(FREE/PRO/ULTRA)를 개별 변경합니다.
+     * 특정 API 키 프로필의 요금제 티어(FREE/PRO/ULTRA)를 단일 원천(`api_key_profiles.planTier`)에 갱신합니다.
      */
     fun updateApiKeyTier(apiKeyId: Long, tierCode: String) {
+        val normalized = JulesCatalog.getTierLimits(tierCode).code
         viewModelScope.launch {
-            dao.updateApiKeyTier(apiKeyId, tierCode)
-            if (activeApiKey.value?.id == apiKeyId) {
-                dao.setPreference(AppPreferenceEntity("jules_plan_tier", tierCode))
-            }
+            dao.updateApiKeyTier(apiKeyId, normalized)
         }
     }
 
     /**
-     * 현재 활성 API 키의 요금제 티어를 순환(FREE -> PRO -> ULTRA)하거나 설정합니다.
+     * 현재 활성 API 키의 요금제 티어를 설정합니다.
      */
     fun setActiveKeyTier(tierCode: String) {
-        viewModelScope.launch {
-            dao.setPreference(AppPreferenceEntity("jules_plan_tier", tierCode))
-            activeApiKey.value?.let { active ->
-                dao.updateApiKeyTier(active.id, tierCode)
-            }
-        }
+        val active = activeApiKey.value ?: return
+        updateApiKeyTier(active.id, tierCode)
+    }
+
+    /**
+     * 현재 활성 API 키의 요금제 티어를 `FREE -> PRO -> ULTRA -> FREE` 순으로 순환합니다.
+     */
+    fun cycleActiveKeyTier() {
+        val active = activeApiKey.value ?: return
+        updateApiKeyTier(active.id, JulesCatalog.nextTierCode(active.planTier))
+    }
+
+    /**
+     * 지정한 API 키 프로필의 요금제 티어를 다음 단계로 순환합니다.
+     */
+    fun cycleApiKeyTier(apiKeyId: Long, currentTierCode: String) {
+        updateApiKeyTier(apiKeyId, JulesCatalog.nextTierCode(currentTierCode))
     }
 
     /**
@@ -253,6 +272,7 @@ class JulesViewModel(
      */
     fun deleteApiKey(id: Long) {
         viewModelScope.launch {
+            timeline.clearDetailsForKey(id)
             dao.deleteSessionsByApiKey(id)
             dao.deleteApiKey(id)
             showMessage(R.string.message_profile_deleted)
@@ -260,16 +280,33 @@ class JulesViewModel(
     }
 
     /**
-     * 앱 환경설정 값을 업데이트합니다 (예: 커밋 작성자 모드, 자동 새로고침 여부).
+     * 앱 환경설정 값을 업데이트합니다.
+     * 요금제 티어 키가 들어온 경우 단일 원천인 활성 `ApiKeyEntity.planTier`로 일원화합니다.
      */
     fun updatePreference(key: String, value: String) {
         viewModelScope.launch {
-            dao.setPreference(AppPreferenceEntity(key, value))
-            if (key == "jules_plan_tier") {
+            if (key == AppPreferencesStore.Keys.LEGACY_PLAN_TIER) {
                 activeApiKey.value?.let { active ->
-                    dao.updateApiKeyTier(active.id, value)
+                    dao.updateApiKeyTier(active.id, JulesCatalog.getTierLimits(value).code)
                 }
+                return@launch
             }
+            val normalizedValue = if (key == AppPreferencesStore.Keys.MODEL_ID) {
+                JulesCatalog.normalizeModelId(value)
+            } else {
+                value
+            }
+            dao.setPreference(AppPreferenceEntity(key, normalizedValue))
+        }
+    }
+
+    /**
+     * 선택한 저장소의 설정 노트(스크립트·환경 변수·Repository Memory)를 단일 소유자 규칙으로 저장합니다.
+     */
+    fun saveRepoNotes(owner: String, repo: String, notes: AppPreferencesStore.RepoNotes) {
+        viewModelScope.launch {
+            AppPreferencesStore.saveRepoNotes(dao, owner, repo, notes)
+            showMessage(R.string.ui_repository_saved, "$owner/$repo")
         }
     }
 
@@ -288,7 +325,7 @@ class JulesViewModel(
             _isLoading.value = true
             try {
               coroutineScope {
-                val sourcesDeferred = async { api.listAllSources(key) }
+                val sourcesDeferred = async { gateway.listAllSources(key) }
                 val activeSessionsDeferred = async { syncSessionsForApiKey(activeEntity) }
 
                 // 비활성 API 키들도 백그라운드에서 병렬로 세션 목록을 동기화하여 키별 소모량(24h/동시실행)을 최신 상태로 유지
@@ -303,17 +340,7 @@ class JulesViewModel(
                 }
 
                 sourcesDeferred.await().onSuccess { resp ->
-                    val entities = resp.map { s ->
-                        CachedSourceEntity(
-                            name = s.name.ifBlank { "sources/${s.id}" },
-                            id = s.id.ifBlank { s.name.removePrefix("sources/") },
-                            owner = s.githubRepo?.owner ?: s.displayName.substringBefore("/", "github"),
-                            repo = s.githubRepo?.repo ?: s.displayName.substringAfter("/", s.displayName),
-                            isPrivate = s.githubRepo?.isPrivate ?: false,
-                            defaultBranch = s.defaultBranchName,
-                            branchesCsv = s.availableBranches.joinToString(",")
-                        )
-                    }
+                    val entities = resp.map { SessionDomainPolicy.toCachedSource(it) }
                     if (activeApiKey.value?.id == activeEntity.id) dao.replaceSources(entities)
                 }.onFailure { err ->
                     showMessage(R.string.message_sources_failed, err.message.orEmpty())
@@ -338,19 +365,19 @@ class JulesViewModel(
         val previous = _apiKeySyncStatuses.value[keyEntity.id] ?: ApiKeySyncStatus()
         _apiKeySyncStatuses.update { it + (keyEntity.id to previous.copy(loading = true, error = null)) }
         try {
-        val result = api.listAllSessions(keyEntity.apiKey).map { remoteSessions ->
+        val result = gateway.listAllSessions(keyEntity.apiKey).map { remoteSessions ->
             val existingById = dao.observeSessions().first().associateBy { it.sessionId }
             // 목록은 즉시 표시하고, 활동 조회가 느려도 세션 상태 표시를 막지 않습니다.
             val initialEntities = remoteSessions.map { s ->
                 val prev = existingById[s.sessionId]
-                s.toEntity(isPinned = prev?.isPinned ?: false, apiKeyId = keyEntity.id, previousEntity = prev)
+                SessionDomainPolicy.toCachedSession(s, isPinned = prev?.isPinned ?: false, apiKeyId = keyEntity.id, previousEntity = prev)
             }
             timeline.cacheSessions(initialEntities, replaceForKey = keyEntity.id)
             // 활성 세션(최대 10개)에 대해 병렬로 액티비티를 조회하여 실제 에이전트 마지막 활동 시각과 무응답 상태를 진단
             val aliveSessions = remoteSessions.filter { it.isAlive }.take(10)
             val activitiesBySessionId = aliveSessions.map { s ->
                 async {
-                    val acts = api.listAllActivities(keyEntity.apiKey, s.sessionId).getOrNull()
+                    val acts = gateway.listAllActivities(keyEntity.apiKey, s.sessionId).getOrNull()
                     if (acts != null) {
                         timeline.cacheActivities(s.sessionId, acts, _selectedSessionId.value)
                     }
@@ -361,7 +388,8 @@ class JulesViewModel(
             val entities = remoteSessions.map { s ->
                 val prev = existingById[s.sessionId]
                 val freshActs = activitiesBySessionId[s.sessionId] ?: timeline.cached(s.sessionId)
-                s.toEntity(
+                SessionDomainPolicy.toCachedSession(
+                    session = s,
                     isPinned = prev?.isPinned ?: false,
                     apiKeyId = keyEntity.id,
                     activities = freshActs,
@@ -410,7 +438,7 @@ class JulesViewModel(
         }
 
         val currentPrefs = preferences.value
-        val langPref = currentPrefs["app_language"]
+        val langPref = currentPrefs[AppPreferencesStore.Keys.APP_LANGUAGE]
         val responseLangCode = JulesLocaleManager.resolveLocale(langPref).language
         // 재시작은 이미 전송한 본문을 재사용하므로 기본 문구를 다시 붙이지 않습니다.
         val cleanBasePrompt = if (includeDefaultPrompt) promptForSubmission(prompt, currentPrefs) else prompt
@@ -420,7 +448,7 @@ class JulesViewModel(
             if (key == DEMO_API_KEY) {
                 val newId = "demo-${System.currentTimeMillis() % 100000}"
                 val repoDisp = sourceName?.removePrefix("sources/github/")?.removePrefix("sources/")
-                    ?.ifBlank { "Repoless (Cloud VM)" } ?: "Repoless (Cloud VM)"
+                    ?.ifBlank { SessionDomainPolicy.REPOLESS_DISPLAY_LABEL } ?: SessionDomainPolicy.REPOLESS_DISPLAY_LABEL
                 val state = if (requirePlanApproval) "AWAITING_PLAN_APPROVAL" else "IN_PROGRESS"
                 val nowIso = java.time.Instant.now().toString()
                 val entity = CachedSessionEntity(
@@ -440,7 +468,7 @@ class JulesViewModel(
                     lastActivityTime = nowIso,
                     lastOriginator = "agent"
                 )
-                dao.upsertSessions(listOf(entity))
+                timeline.cacheSessions(listOf(entity))
                 _isLoading.value = false
                 showMessage(R.string.message_session_created)
                 openSession(newId)
@@ -463,7 +491,7 @@ class JulesViewModel(
                 automationMode = if (autoCreatePr) "AUTO_CREATE_PR" else null
             )
 
-            api.createSession(key, req)
+            gateway.createSession(key, req)
                 .onSuccess { created ->
                     val initialUserAct = JulesActivity(
                         id = "optimistic-init-${created.sessionId}",
@@ -473,9 +501,10 @@ class JulesViewModel(
                         userMessaged = MessageEvent(message = cleanBasePrompt)
                     )
                     timeline.enqueue(created.sessionId, initialUserAct)
-                    dao.upsertSessions(
+                    timeline.cacheSessions(
                         listOf(
-                            created.toEntity(
+                            SessionDomainPolicy.toCachedSession(
+                                session = created,
                                 isPinned = false,
                                 apiKeyId = activeEntity.id,
                                 activities = listOf(initialUserAct),
@@ -503,7 +532,7 @@ class JulesViewModel(
     fun nudgeStalledSession(sessionId: String) {
         val currentEntity = allSessions.value.find { it.sessionId == sessionId }
         val stepHint = currentEntity?.currentStepTitle?.takeIf { it.isNotBlank() }
-        val langCode = JulesLocaleManager.resolveLocale(preferences.value["app_language"]).language
+        val langCode = JulesLocaleManager.resolveLocale(preferences.value[AppPreferencesStore.Keys.APP_LANGUAGE]).language
         val nudgeText = if (langCode == "ko") {
             if (stepHint != null) {
                 "승인된 실행 계획의 현재 단계('$stepHint') 코드 작성 및 터미널 검증을 즉시 수행하고 진행 상태(Progress Update)를 출력해 주세요."
@@ -525,7 +554,7 @@ class JulesViewModel(
      */
     fun recreateStalledSession(session: JulesSession, onCreated: (String) -> Unit = {}) {
         val cleanPrompt = session.prompt
-        val sourceName = session.sourceContext?.source?.takeIf { !it.contains("Repoless", ignoreCase = true) }
+        val sourceName = session.sourceContext?.source?.takeIf { !SessionDomainPolicy.isRepoless(it) }
         val branchName = session.branchDisplay
         val cleanTitle = session.displayTitle.lineSequence().firstOrNull()?.take(50) ?: "재시작 세션"
         createSession(
@@ -559,7 +588,7 @@ class JulesViewModel(
         // 1. 메모리 내 세션 리스트 및 액티비티 캐시에서 즉시(0ms) 바인딩하여 빈 화면 대기 제거
         allSessions.value.find { it.sessionId == sessionId }?.let { cachedEntity ->
             if (isSwitchingSession || _selectedSessionDetail.value == null) {
-                _selectedSessionDetail.value = cachedEntity.toModel()
+                _selectedSessionDetail.value = SessionDomainPolicy.toSessionModel(cachedEntity)
             }
         }
         val memActs = timeline.cached(sessionId)
@@ -569,45 +598,44 @@ class JulesViewModel(
             _activities.value = timeline.pending(sessionId)
         }
 
+        startSessionPolling(sessionId, initialFullFetch = true)
+    }
+
+    /**
+     * 세션 상세 화면의 실시간 폴링 루프를 시작합니다.
+     * 첫 조회는 전체 이력을 동기화하고, 이후 폴링 주기는 공식 `createTime` 필터를 활용한 증분 조회로 네트워크 부하를 줄입니다.
+     */
+    private fun startSessionPolling(sessionId: String, initialFullFetch: Boolean) {
         pollingJob?.cancel()
         pollingJob = viewModelScope.launch {
-            // 2. Room DB에 캐시된 이전 액티비티가 있으면 네트워크 응답 전에 먼저 로드
-            if (memActs == null) {
-                val cachedRow = try { dao.getCachedActivities(sessionId) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { null }
-                cachedRow?.let {
-                    runCatching {
-                        withContext(Dispatchers.Default) {
-                            api.json.decodeFromString<List<JulesActivity>>(cachedRow.activitiesJson)
-                        }
-                    }.onSuccess { diskActs ->
-                        if (diskActs.isNotEmpty() && _selectedSessionId.value == sessionId) {
-                            timeline.remember(sessionId, diskActs, _selectedSessionId.value)
-                            _activities.value = mergeActivitiesWithOptimistic(sessionId, diskActs)
-                        }
-                    }
+            // 2. 메모리 캐시가 없으면 Room 디스크 캐시에서 타임라인 소유자를 통해 먼저 복원
+            if (timeline.cached(sessionId) == null) {
+                val diskActs = timeline.loadActivitiesFromDisk(sessionId, _selectedSessionId.value)
+                if (!diskActs.isNullOrEmpty() && _selectedSessionId.value == sessionId) {
+                    _activities.value = mergeActivitiesWithOptimistic(sessionId, diskActs)
                 }
             }
 
             // 3. 실시간 고속 폴링 (진행 중이거나 낙관적 메시지/에이전트 응답 대기 중에는 고속 간격)
+            var isFirstPoll = initialFullFetch
             while (true) {
                 try {
-                    loadSessionDetailAndActivities(sessionId)
+                    loadSessionDetailAndActivities(sessionId, useIncrementalCursor = !isFirstPoll)
+                    isFirstPoll = false
                 } finally {
                     if (_selectedSessionId.value == sessionId && pollingJob == kotlin.coroutines.coroutineContext[Job]) {
                         _isTimelineLoading.value = false
                     }
                 }
                 val currentSession = _selectedSessionDetail.value
-                val currentState = currentSession?.state ?: ""
+                val currentState = SessionDomainPolicy.SessionState.fromRaw(currentSession?.state)
                 val hasPending = timeline.pending(sessionId).isNotEmpty()
                 val lastActIsUser = _activities.value.lastOrNull()?.originator?.equals("user", ignoreCase = true) == true
                 val stillWaitingForAgent = hasPending || (lastActIsUser && currentSession?.isAlive != false)
                 if (!stillWaitingForAgent) {
                     _isAwaitingResponse.value = false
                 }
-                if ((!stillWaitingForAgent && currentState in listOf("COMPLETED", "FAILED", "PAUSED")) ||
+                if ((!stillWaitingForAgent && currentState.isTerminalOrPaused) ||
                     activeApiKey.value?.apiKey == DEMO_API_KEY
                 ) {
                     _isAwaitingResponse.value = false
@@ -632,26 +660,30 @@ class JulesViewModel(
     }
 
     /**
-     * 현재 선택된 세션의 상세 데이터와 액티비티를 즉시 새로고침합니다.
+     * 현재 선택된 세션의 상세 데이터와 전체 활동 목록을 즉시 새로고침합니다.
      */
     fun refreshSelectedSession() {
         val id = _selectedSessionId.value ?: return
         viewModelScope.launch {
-            loadSessionDetailAndActivities(id)
+            loadSessionDetailAndActivities(id, useIncrementalCursor = false)
         }
     }
 
     /**
      * `getSession`과 `listActivities`를 직렬이 아닌 `async` 병렬로 동시에 호출하여
      * 타임라인 로딩 지연을 절반 이하로 단축합니다.
+     * `useIncrementalCursor = true`이면 마지막 확정 활동의 `createTime` 이후 항목만 증분 조회해 기존 타임라인과 병합합니다.
      */
-    private suspend fun loadSessionDetailAndActivities(sessionId: String) {
+    private suspend fun loadSessionDetailAndActivities(
+        sessionId: String,
+        useIncrementalCursor: Boolean = false
+    ) {
         val activeEntity = activeApiKey.value ?: return
         val key = activeEntity.apiKey
         if (key == DEMO_API_KEY) {
             val cached = dao.getCachedSession(sessionId)
             if (cached != null) {
-                _selectedSessionDetail.value = cached.toModel()
+                _selectedSessionDetail.value = SessionDomainPolicy.toSessionModel(cached)
                 if (timeline.cached(sessionId).isNullOrEmpty()) {
                     val demoActs = buildDemoActivities(cached)
                     timeline.remember(sessionId, demoActs, _selectedSessionId.value)
@@ -662,16 +694,38 @@ class JulesViewModel(
         }
 
         coroutineScope {
-            val sessionDeferred = async { api.getSession(key, sessionId) }
-            val activitiesDeferred = async { api.listAllActivities(key, sessionId) }
+            val existingCached = timeline.cached(sessionId)
+            val cursor = if (useIncrementalCursor && !existingCached.isNullOrEmpty()) {
+                timeline.latestConfirmedCreateTime(sessionId)
+            } else {
+                null
+            }
+
+            val sessionDeferred = async { gateway.getSession(key, sessionId) }
+            val activitiesDeferred = async {
+                val primary = gateway.listAllActivities(key, sessionId, createTime = cursor)
+                // 증분 커서 파라미터를 서버가 거부할 경우 전체 조회로 안전 폴백합니다.
+                if (cursor != null && primary.isFailure) {
+                    gateway.listAllActivities(key, sessionId, createTime = null) to false
+                } else {
+                    primary to (cursor != null)
+                }
+            }
 
             val sessionResult = sessionDeferred.await()
-            val activitiesResult = activitiesDeferred.await()
+            val (activitiesResult, usedIncremental) = activitiesDeferred.await()
 
             // 전환·삭제 이후 도착한 요청 결과는 현재 화면을 덮어쓰지 않습니다.
             if (activeApiKey.value?.id != activeEntity.id || timeline.isDeleted(sessionId)) return@coroutineScope
-            val rawServerActs = activitiesResult.getOrNull()?.map { summary ->
-                loadedActivities["${activeEntity.id}/$sessionId/${summary.id.ifBlank { summary.name.substringAfterLast('/') }}"] ?: summary
+            val rawServerActs = activitiesResult.getOrNull()?.let { incoming ->
+                if (usedIncremental && !existingCached.isNullOrEmpty()) {
+                    timeline.mergeIncremental(activeEntity.id, sessionId, existingCached, incoming)
+                } else {
+                    incoming.map { summary ->
+                        val activityId = summary.id.ifBlank { summary.name.substringAfterLast('/') }
+                        timeline.getLoadedDetail(activeEntity.id, sessionId, activityId) ?: summary
+                    }
+                }
             }
             if (rawServerActs != null) {
                 val merged = mergeActivitiesWithOptimistic(sessionId, rawServerActs)
@@ -690,7 +744,8 @@ class JulesViewModel(
                 val ownerKeyId = activeEntity.id
                 timeline.cacheSessions(
                     listOf(
-                        session.toEntity(
+                        SessionDomainPolicy.toCachedSession(
+                            session = session,
                             isPinned = pinned,
                             apiKeyId = ownerKeyId,
                             activities = rawServerActs ?: timeline.cached(sessionId),
@@ -745,7 +800,7 @@ class JulesViewModel(
                         lastActivityTime = nowIso,
                         lastOriginator = "agent"
                     )
-                    dao.upsertSessions(listOf(updated))
+                    timeline.cacheSessions(listOf(updated))
                     loadSessionDetailAndActivities(sessionId)
                 }
                 _isLoading.value = false
@@ -753,10 +808,10 @@ class JulesViewModel(
                 return@launch
             }
 
-            api.approvePlan(key, sessionId)
+            gateway.approvePlan(key, sessionId)
                 .onSuccess {
                     showMessage(R.string.message_plan_approved)
-                    loadSessionDetailAndActivities(sessionId)
+                    loadSessionDetailAndActivities(sessionId, useIncrementalCursor = false)
                 }
                 .onFailure { err ->
                     showMessage(R.string.message_approval_failed, err.message.orEmpty())
@@ -775,7 +830,7 @@ class JulesViewModel(
         // 타임라인·데모·실제 API가 같은 최종 본문을 사용하도록 전송 전에 한 번 합칩니다.
         val cleanInput = promptForSubmission(message, preferences.value)
         val key = activeApiKey.value?.apiKey ?: return
-        val langCode = JulesLocaleManager.resolveLocale(preferences.value["app_language"]).language
+        val langCode = JulesLocaleManager.resolveLocale(preferences.value[AppPreferencesStore.Keys.APP_LANGUAGE]).language
 
         // 1. 낙관적(Optimistic) 사용자 메시지 즉시(0ms) 타임라인 반영 및 로딩 상태 활성화
         _isAwaitingResponse.value = true
@@ -824,11 +879,13 @@ class JulesViewModel(
         timeline.enqueue(sessionId, optimisticUserAct)
         _activities.value = sortActivitiesChronologically(_activities.value + optimisticUserAct)
 
-        // 2. 백그라운드 비동기 전송 및 즉시 폴링 루프 깨우기
+        // 2. 백그라운드 비동기 전송 및 화면 깜빡임 없이 폴링 루프 깨우기
         viewModelScope.launch {
-            api.sendMessage(key, sessionId, cleanInput)
+            gateway.sendMessage(key, sessionId, cleanInput)
                 .onSuccess {
-                    if (_selectedSessionId.value == sessionId && activeApiKey.value?.apiKey == key) openSession(sessionId)
+                    if (_selectedSessionId.value == sessionId && activeApiKey.value?.apiKey == key) {
+                        startSessionPolling(sessionId, initialFullFetch = false)
+                    }
                 }
                 .onFailure { err ->
                     timeline.reject(sessionId, optimisticUserAct.id)
@@ -856,7 +913,7 @@ class JulesViewModel(
             val owner = dao.observeApiKeys().first().find { it.id == ownerId }
                 ?: error("이 세션의 API 키 프로필을 찾을 수 없습니다.")
             if (owner.apiKey != DEMO_API_KEY) {
-                val result = api.deleteSession(owner.apiKey, sessionId)
+                val result = gateway.deleteSession(owner.apiKey, sessionId)
                 val error = result.exceptionOrNull()
                 // 이미 원격에서 삭제된 세션(404)도 로컬 정리를 허용합니다.
                 if (error != null && (error as? com.jules.code.data.remote.JulesApiException)?.statusCode != 404) {
@@ -866,9 +923,6 @@ class JulesViewModel(
             timeline.deleteSession(sessionId)
             if (_selectedSessionId.value == sessionId) {
                 closeSession()
-                _selectedSessionId.value = null
-                _selectedSessionDetail.value = null
-                _activities.value = emptyList()
             }
             showMessage(R.string.message_session_deleted)
             onDeleted()
@@ -883,7 +937,7 @@ class JulesViewModel(
         }
     }
 
-    /** 선택한 활동만 단건 API로 갱신하고 기존 타임라인과 합칩니다. */
+    /** 선택한 활동만 단건 API로 갱신하고 타임라인 소유자의 상세 LRU와 합칩니다. */
     fun refreshActivity(sessionId: String, activityId: String, force: Boolean = false) {
         if (activityId in _loadingActivityIds.value) return
         val owner = activeApiKey.value ?: return
@@ -892,16 +946,17 @@ class JulesViewModel(
         _activityErrors.update { it - activityId }
         viewModelScope.launch {
           try {
-            val cacheKey = "${owner.id}/$sessionId/$activityId"
-            val result = loadedActivities[cacheKey]?.takeUnless { force }?.let { Result.success(it) }
-                ?: activityLoadSemaphore.withPermit { api.getActivity(owner.apiKey, sessionId, activityId) }
+            val result = timeline.getLoadedDetail(owner.id, sessionId, activityId)
+                ?.takeUnless { force }
+                ?.let { Result.success(it) }
+                ?: timeline.withDetailLoadPermit { gateway.getActivity(owner.apiKey, sessionId, activityId) }
             result.onSuccess { fresh ->
                 if (activeApiKey.value?.id != owner.id || timeline.isDeleted(sessionId)) return@onSuccess
                 val existing = timeline.cached(sessionId).orEmpty().find {
                     it.id == activityId || it.name.substringAfterLast('/') == activityId
                 }
                 val detail = fresh.copy(description = fresh.description.ifBlank { existing?.description.orEmpty() })
-                loadedActivities[cacheKey] = detail
+                timeline.putLoadedDetail(owner.id, sessionId, activityId, detail)
                 val updated = timeline.cached(sessionId).orEmpty().map {
                     if (it.id == activityId || it.name.substringAfterLast('/') == activityId) detail else it
                 }
@@ -914,22 +969,14 @@ class JulesViewModel(
         }
     }
 
-    /** 저장소 단건 조회로 브랜치와 메타데이터를 갱신합니다. */
+    /** 저장소 단건 조회로 브랜치와 메타데이터를 단일 매퍼(`SessionDomainPolicy.toCachedSource`)로 갱신합니다. */
     fun refreshSource(sourceName: String) {
         val owner = activeApiKey.value ?: return
         if (owner.apiKey == DEMO_API_KEY) return
         viewModelScope.launch {
-            api.getSource(owner.apiKey, sourceName).onSuccess { source ->
+            gateway.getSource(owner.apiKey, sourceName).onSuccess { source ->
                 if (activeApiKey.value?.id == owner.id) {
-                    dao.upsertSources(listOf(CachedSourceEntity(
-                        name = source.name.ifBlank { sourceName },
-                        id = source.id.ifBlank { sourceName.removePrefix("sources/") },
-                        owner = source.githubRepo?.owner.orEmpty(),
-                        repo = source.githubRepo?.repo.orEmpty(),
-                        isPrivate = source.githubRepo?.isPrivate ?: false,
-                        defaultBranch = source.defaultBranchName,
-                        branchesCsv = source.availableBranches.joinToString(",")
-                    )))
+                    dao.upsertSources(listOf(SessionDomainPolicy.toCachedSource(source, fallbackName = sourceName)))
                 }
             }.onFailure { showMessage(R.string.message_sources_failed, it.message.orEmpty()) }
         }
@@ -1061,7 +1108,7 @@ class JulesViewModel(
         dao.upsertSources(demoSources)
 
         val currentDemoSessions = dao.observeSessions().first().filter { it.apiKeyId == demoKeyId || it.sessionId.startsWith("demo-") }
-        val demoSeededKey = "demo_seeded_$demoKeyId"
+        val demoSeededKey = AppPreferencesStore.Keys.demoSeeded(demoKeyId)
         val wasSeeded = dao.observePreferences().first().any { it.prefKey == demoSeededKey && it.prefValue == "true" }
         if (currentDemoSessions.isEmpty() && !wasSeeded) {
             val demoSessions = listOf(
@@ -1105,7 +1152,7 @@ class JulesViewModel(
                     totalStepsCount = 3
                 )
             )
-            dao.upsertSessions(demoSessions)
+            timeline.cacheSessions(demoSessions)
         }
         dao.setPreference(AppPreferenceEntity(demoSeededKey, "true"))
     }
@@ -1177,334 +1224,61 @@ class JulesViewModel(
         )
     }
 
-    private fun JulesSession.toEntity(
-        isPinned: Boolean,
-        apiKeyId: Long,
-        activities: List<JulesActivity>? = null,
-        previousEntity: CachedSessionEntity? = null
-    ): CachedSessionEntity {
-        val pr = outputs.firstOrNull { it.pullRequest != null }?.pullRequest
-        val cleanPrompt = prompt
-        val cleanTitle = displayTitle.lineSequence().firstOrNull()?.take(80) ?: displayTitle
-
-        val diag = if (activities != null) {
-            diagnoseSessionHealth(this, activities)
-        } else null
-
-        return CachedSessionEntity(
-            sessionId = sessionId,
-            name = name.ifBlank { "sessions/$sessionId" },
-            title = cleanTitle,
-            prompt = cleanPrompt,
-            state = state,
-            repoDisplay = repoDisplay,
-            branchDisplay = branchDisplay,
-            prUrl = pr?.url ?: "",
-            prTitle = pr?.title ?: "",
-            createTime = createTime,
-            updateTime = updateTime,
-            isPinned = isPinned,
-            apiKeyId = apiKeyId,
-            lastActivityTime = diag?.lastActivityTime ?: previousEntity?.lastActivityTime.orEmpty(),
-            lastOriginator = diag?.lastOriginator ?: previousEntity?.lastOriginator.orEmpty(),
-            unansweredUserCount = diag?.unansweredUserCount ?: previousEntity?.unansweredUserCount ?: 0,
-            currentStepTitle = diag?.currentStepTitle ?: previousEntity?.currentStepTitle.orEmpty(),
-            completedStepsCount = diag?.completedStepsCount ?: previousEntity?.completedStepsCount ?: 0,
-            totalStepsCount = diag?.totalStepsCount ?: previousEntity?.totalStepsCount ?: 0
-        )
-    }
-
-    private fun CachedSessionEntity.toModel(): JulesSession {
-        val outputsList = if (prUrl.isNotBlank()) {
-            listOf(SessionOutput(pullRequest = PullRequestOutput(url = prUrl, title = prTitle)))
-        } else emptyList()
-        return JulesSession(
-            name = name,
-            id = sessionId,
-            title = title,
-            prompt = prompt,
-            state = state,
-            sourceContext = SourceContext(
-                source = "sources/github/$repoDisplay",
-                githubRepoContext = GithubRepoContext(startingBranch = branchDisplay)
-            ),
-            outputs = outputsList,
-            createTime = createTime,
-            updateTime = updateTime
-        )
-    }
-
     companion object {
         const val DEMO_API_KEY = "DEMO_MODE_KEY"
 
         /** 에이전트 마지막 응답 이후 무응답 멈춤(Stalled) 의심 임계값: 5분 */
-        const val STALLED_AGENT_THRESHOLD_MS = 5L * 60L * 1000L
+        const val STALLED_AGENT_THRESHOLD_MS = SessionDomainPolicy.STALLED_AGENT_THRESHOLD_MS
 
         /** 사용자의 후속 메시지 전송 이후 에이전트 무응답 임계값: 2분 */
-        const val STALLED_USER_MSG_THRESHOLD_MS = 2L * 60L * 1000L
+        const val STALLED_USER_MSG_THRESHOLD_MS = SessionDomainPolicy.STALLED_USER_MSG_THRESHOLD_MS
 
-        /**
-         * API 키별 작업 소모량 및 세션 상태 요약 데이터 모델입니다.
-         */
-        data class ApiKeyUsageSummary(
-            val apiKeyId: Long,
-            val label: String,
-            val tier: PlanTierLimits,
-            val used24h: Int,
-            val remainingDaily: Int,
-            val concurrentUsed: Int,
-            val remainingConcurrent: Int,
-            val totalSessions: Int,
-            val completedCount: Int,
-            val failedCount: Int,
-            val stalledCount: Int
-        )
+        /** 기존 호출부 및 단위 테스트와의 호환을 위해 도메인 정책 모델에 위임합니다. */
+        val AVAILABLE_MODELS: List<JulesCatalog.JulesModelOption>
+            get() = JulesCatalog.AVAILABLE_MODELS
 
-        /** 표시 언어와 관계없이 세션 지연의 판정 원인을 구분합니다. */
-        enum class SessionHealthReason { NONE, NORMAL, PLAN_STALLED, UNANSWERED_MESSAGES, AGENT_STALLED }
+        /** 기존 호출부와의 호환을 위해 카탈로그 요금제 티어 목록에 위임합니다. */
+        val PLAN_TIERS: List<JulesCatalog.PlanTierLimits>
+            get() = JulesCatalog.PLAN_TIERS
 
-        /** 판정 결과와 원시 수치만 전달하며 문장과 시간 단위는 화면에서 번역합니다. */
-        data class SessionHealthDiagnostic(
-            val isStalled: Boolean,
-            val reason: SessionHealthReason,
-            val silentDurationMinutes: Long,
-            val unansweredUserCount: Int,
-            val lastActivityTime: String,
-            val lastOriginator: String,
-            val currentStepTitle: String,
-            val completedStepsCount: Int,
-            val totalStepsCount: Int,
-            val sessionState: String = ""
-        )
+        /** 요금제 티어 한도 조회를 `JulesCatalog`로 위임합니다. */
+        fun getTierLimits(tierCode: String?): JulesCatalog.PlanTierLimits =
+            JulesCatalog.getTierLimits(tierCode)
 
-        /**
-         * 특정 API 키에 속한 세션 목록으로부터 일일 소모량(24h), 동시 실행 슬롯, 완료/실패/응답지연 통계를 계산합니다.
-         */
+        /** API 키별 사용량 계산을 `SessionDomainPolicy`로 위임합니다. */
         fun computeApiKeyUsage(
             keyEntity: ApiKeyEntity,
             keySessions: List<CachedSessionEntity>,
             tierCodeOverride: String? = null,
             nowMillis: Long = System.currentTimeMillis()
-        ): ApiKeyUsageSummary {
-            val tier = getTierLimits(tierCodeOverride ?: keyEntity.planTier)
-            val used24h = countRolling24hSessions(keySessions, nowMillis)
-            val remainingDaily = (tier.dailyLimit - used24h).coerceAtLeast(0)
-            val concurrentUsed = countConcurrentActiveSessions(keySessions)
-            val remainingConcurrent = (tier.concurrentLimit - concurrentUsed).coerceAtLeast(0)
-            val completed = keySessions.count { it.state.equals("COMPLETED", ignoreCase = true) }
-            val failed = keySessions.count { it.state.equals("FAILED", ignoreCase = true) }
-            val stalled = keySessions.count { isCachedSessionStalled(it, nowMillis) }
+        ): SessionDomainPolicy.ApiKeyUsageSummary =
+            SessionDomainPolicy.computeApiKeyUsage(keyEntity, keySessions, tierCodeOverride, nowMillis)
 
-            return ApiKeyUsageSummary(
-                apiKeyId = keyEntity.id,
-                label = keyEntity.label,
-                tier = tier,
-                used24h = used24h,
-                remainingDaily = remainingDaily,
-                concurrentUsed = concurrentUsed,
-                remainingConcurrent = remainingConcurrent,
-                totalSessions = keySessions.size,
-                completedCount = completed,
-                failedCount = failed,
-                stalledCount = stalled
-            )
-        }
-
-        /**
-         * 캐시된 세션 엔티티 기준으로 현재 응답 지연/멈춤(Stalled) 상태인지 판별합니다.
-         */
+        /** 캐시 세션 스턱 판별을 `SessionDomainPolicy`로 위임합니다. */
         fun isCachedSessionStalled(
             session: CachedSessionEntity,
             nowMillis: Long = System.currentTimeMillis()
-        ): Boolean {
-            if (session.state.uppercase() !in listOf("IN_PROGRESS", "PLANNING", "QUEUED")) return false
-            val refIso = session.lastActivityTime.ifBlank { session.createTime }
-            val refMillis = parseActivityTimestamp(refIso)
-            if (refMillis <= 0L || refMillis > nowMillis) return false
-            val elapsed = nowMillis - refMillis
-            return if (session.unansweredUserCount > 0 || session.lastOriginator.equals("user", ignoreCase = true)) {
-                elapsed >= STALLED_USER_MSG_THRESHOLD_MS
-            } else {
-                elapsed >= STALLED_AGENT_THRESHOLD_MS
-            }
-        }
+        ): Boolean =
+            SessionDomainPolicy.isCachedSessionStalled(session, nowMillis)
 
-        /**
-         * 세션과 액티비티 타임라인을 분석하여 왜 작업이 진행되지 않거나 묵묵부답인지 정확히 진단합니다.
-         * (주의: Jules API의 `session.updateTime`은 단순 조회 시에도 현재 시각으로 갱신되므로 반드시 마지막 Activity 생성 시각과 비교해야 합니다.)
-         */
+        /** 상세 세션 건강 진단을 `SessionDomainPolicy`로 위임합니다. */
         fun diagnoseSessionHealth(
             session: JulesSession?,
             activities: List<JulesActivity>,
             nowMillis: Long = System.currentTimeMillis()
-        ): SessionHealthDiagnostic {
-            if (session == null) {
-                return SessionHealthDiagnostic(
-                    isStalled = false,
-                    reason = SessionHealthReason.NONE,
-                    silentDurationMinutes = 0L,
-                    unansweredUserCount = 0,
-                    lastActivityTime = "",
-                    lastOriginator = "",
-                    currentStepTitle = "",
-                    completedStepsCount = 0,
-                    totalStepsCount = 0
-                )
-            }
+        ): SessionDomainPolicy.SessionHealthDiagnostic =
+            SessionDomainPolicy.diagnoseSessionHealth(session, activities, nowMillis)
 
-            val sorted = sortActivitiesChronologically(activities)
-            val allPlans = sorted.mapNotNull { it.planGenerated?.plan }
-            val latestPlan = allPlans.lastOrNull()
-            val steps = latestPlan?.steps.orEmpty()
-            val totalSteps = steps.size
-            val completedSteps = steps.count { it.state.equals("COMPLETED", ignoreCase = true) }
-            val currentStep = steps.firstOrNull { !it.state.equals("COMPLETED", ignoreCase = true) }
-            val currentStepTitle = currentStep?.displayTitle.orEmpty()
+        /** 최근 24시간 롤링 세션 집계를 `SessionDomainPolicy`로 위임합니다. */
+        fun countRolling24hSessions(
+            sessions: List<CachedSessionEntity>,
+            nowMillis: Long = System.currentTimeMillis()
+        ): Int =
+            SessionDomainPolicy.countRolling24hSessions(sessions, nowMillis)
 
-            val lastAct = sorted.lastOrNull()
-            val lastActTime = lastAct?.createTime?.ifBlank { session.createTime } ?: session.createTime
-            val lastOriginator = lastAct?.originator.orEmpty()
-
-            // 마지막 에이전트 활동 이후 사용자가 보낸 미응답(Unanswered) 메시지 개수 및 최초 대기 시작 시각 계산
-            val lastAgentIdx = sorted.indexOfLast { it.originator.equals("agent", ignoreCase = true) }
-            val trailingUserActs = if (lastAgentIdx >= 0) {
-                sorted.subList(lastAgentIdx + 1, sorted.size)
-            } else {
-                sorted
-            }
-            val unansweredUserMsgs = trailingUserActs.count {
-                it.originator.equals("user", ignoreCase = true) && it.resolvedUserMessage != null
-            }
-            val hasPlanApprovedOnly = trailingUserActs.any { it.planApproved != null }
-
-            val lastAgentTimeStr = if (lastAgentIdx >= 0) sorted[lastAgentIdx].createTime else session.createTime
-            val lastAgentMillis = parseActivityTimestamp(lastAgentTimeStr).takeIf { it in 1..nowMillis } ?: nowMillis
-            val lastEventMillis = parseActivityTimestamp(lastActTime).takeIf { it in 1..nowMillis } ?: lastAgentMillis
-
-            val agentSilentMs = (nowMillis - lastAgentMillis).coerceAtLeast(0L)
-            val lastEventSilentMs = (nowMillis - lastEventMillis).coerceAtLeast(0L)
-            val silentMinutes = agentSilentMs / 60_000L
-
-            val stateUpper = session.state.uppercase()
-            val isWorkingState = stateUpper in listOf("IN_PROGRESS", "PLANNING", "QUEUED")
-
-            val isStalled = isWorkingState && (
-                (unansweredUserMsgs > 0 && lastEventSilentMs >= STALLED_USER_MSG_THRESHOLD_MS) ||
-                    (agentSilentMs >= STALLED_AGENT_THRESHOLD_MS)
-                )
-
-            if (!isStalled) {
-                return SessionHealthDiagnostic(
-                    isStalled = false,
-                    reason = SessionHealthReason.NORMAL,
-                    silentDurationMinutes = silentMinutes,
-                    unansweredUserCount = unansweredUserMsgs,
-                    lastActivityTime = lastActTime,
-                    lastOriginator = lastOriginator,
-                    currentStepTitle = currentStepTitle,
-                    completedStepsCount = completedSteps,
-                    totalStepsCount = totalSteps,
-                    sessionState = session.state
-                )
-            }
-
-            val hasAnyDiffOrBash = sorted.any { it.artifacts.isNotEmpty() || it.progressUpdated != null }
-            val reason = when {
-                latestPlan != null && !hasAnyDiffOrBash && (hasPlanApprovedOnly || unansweredUserMsgs > 0) -> SessionHealthReason.PLAN_STALLED
-                unansweredUserMsgs > 0 -> SessionHealthReason.UNANSWERED_MESSAGES
-                else -> SessionHealthReason.AGENT_STALLED
-            }
-
-            return SessionHealthDiagnostic(
-                isStalled = true,
-                reason = reason,
-                silentDurationMinutes = silentMinutes,
-                unansweredUserCount = unansweredUserMsgs,
-                lastActivityTime = lastActTime,
-                lastOriginator = lastOriginator,
-                currentStepTitle = currentStepTitle,
-                completedStepsCount = completedSteps,
-                totalStepsCount = totalSteps,
-                sessionState = session.state
-            )
-        }
-
-        /**
-         * Google Jules에서 선택 가능한 기반 AI 모델 옵션입니다.
-         */
-        data class JulesModelOption(
-            val id: String,
-            val shortName: String,
-            val description: String,
-            val badge: String
-        )
-
-        val AVAILABLE_MODELS = listOf(
-            JulesModelOption(
-                id = "GEMINI_3_1_PRO",
-                shortName = "Gemini 3.1 Pro",
-                description = "깊은 추론 & 대규모 아키텍처 리팩토링 (Pro/Ultra 권장)",
-                badge = "DEEP REASONING"
-            ),
-            JulesModelOption(
-                id = "GEMINI_3_6_FLASH",
-                shortName = "Gemini 3.6 Flash",
-                description = "초고속 코드 패치, 단위 테스트 생성 및 빠른 반복 작업",
-                badge = "FAST"
-            )
-        )
-
-        /**
-         * Google Jules 요금제 티어별 일일 작업 한도(Rolling 24h) 및 동시 실행(Concurrent) 한도입니다.
-         */
-        data class PlanTierLimits(
-            val code: String,
-            val displayName: String,
-            val dailyLimit: Int,
-            val concurrentLimit: Int
-        )
-
-        val PLAN_TIERS = listOf(
-            PlanTierLimits("FREE", "Free (기본 15회/일 • 동시 3개)", 15, 3),
-            PlanTierLimits("PRO", "Google AI Pro (100회/일 • 동시 15개)", 100, 15),
-            PlanTierLimits("ULTRA", "Google AI Ultra (300회/일 • 동시 60개)", 300, 60)
-        )
-
-        fun getTierLimits(tierCode: String?): PlanTierLimits =
-            PLAN_TIERS.find { it.code.equals(tierCode, ignoreCase = true) } ?: PLAN_TIERS.first()
-
-        /**
-         * 세션 목록에서 최근 24시간(Rolling 24h Window) 이내에 생성된 세션 수를 계산합니다.
-         */
-        fun countRolling24hSessions(sessions: List<CachedSessionEntity>, nowMillis: Long = System.currentTimeMillis()): Int {
-            val cutoff = nowMillis - 24L * 60L * 60L * 1000L
-            return sessions.count { s ->
-                val ct = s.createTime.trim()
-                if (ct.contains("방금") || ct.contains("오늘")) {
-                    true
-                } else {
-                    try {
-                        java.time.Instant.parse(ct).toEpochMilli() >= cutoff
-                    } catch (_: Exception) {
-                        false
-                    }
-                }
-            }
-        }
-
-        /**
-         * 현재 동시 실행 중(Concurrent Active)인 세션 수를 계산합니다.
-         */
+        /** 동시 실행 세션 집계를 `SessionDomainPolicy`로 위임합니다. */
         fun countConcurrentActiveSessions(sessions: List<CachedSessionEntity>): Int =
-            sessions.count {
-                it.state.uppercase() in listOf(
-                    "QUEUED",
-                    "PLANNING",
-                    "IN_PROGRESS",
-                    "AWAITING_PLAN_APPROVAL",
-                    "AWAITING_USER_FEEDBACK"
-                )
-            }
+            SessionDomainPolicy.countConcurrentActiveSessions(sessions)
 
         /**
          * Context로부터 `JulesViewModel`을 생성하는 Factory입니다.
@@ -1513,12 +1287,13 @@ class JulesViewModel(
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val db = JulesDatabase.getInstance(context)
-                return JulesViewModel(db.dao(), JulesApiClient(contentDirectory = java.io.File(context.cacheDir, "activity-content"))) as T
+                val client = JulesApiClient(contentDirectory = java.io.File(context.cacheDir, "activity-content"))
+                return JulesViewModel(db.dao(), RemoteJulesGateway(client)) as T
             }
         }
     }
 }
 
-
-typealias ApiKeyUsageSummary = JulesViewModel.Companion.ApiKeyUsageSummary
-typealias SessionHealthDiagnostic = JulesViewModel.Companion.SessionHealthDiagnostic
+typealias ApiKeyUsageSummary = SessionDomainPolicy.ApiKeyUsageSummary
+typealias SessionHealthDiagnostic = SessionDomainPolicy.SessionHealthDiagnostic
+typealias SessionHealthReason = SessionDomainPolicy.SessionHealthReason

@@ -135,18 +135,21 @@ class JulesApiClient(
 
     /**
      * 세션 활동 요약을 조회하며 본문과 첨부는 선택 시 getActivity로 불러옵니다.
+     * `createTime`을 지정하면 2026년 REST API 확장 규격에 따라 해당 시각 이후의 신규 활동만 증분 조회합니다.
      * (`GET /v1alpha/sessions/{sessionId}/activities`)
      */
     suspend fun listActivities(
         apiKey: String,
         sessionId: String,
         pageSize: Int = 100,
-        pageToken: String? = null
+        pageToken: String? = null,
+        createTime: String? = null
     ): Result<ActivitiesResponse> = apiResult {
         val cleanId = sessionId.substringAfterLast("/")
         val params = buildList {
             add("pageSize=$pageSize")
             if (!pageToken.isNullOrBlank()) add("pageToken=${encode(pageToken)}")
+            if (!createTime.isNullOrBlank()) add("createTime=${encode(createTime.trim())}")
         }.joinToString("&")
         val summaryFields = "activities(name,id,originator,description,createTime,planGenerated,planApproved,userMessaged,agentMessaged,progressUpdated,sessionCompleted,sessionFailed,artifacts(changeSet(source),bashOutput(command,exitCode),media(mimeType))),nextPageToken"
         val raw = request("GET", "/sessions/$cleanId/activities?$params&fields=${encode(summaryFields)}", apiKey, activityResponse = true)
@@ -180,9 +183,13 @@ class JulesApiClient(
         }
     }
 
-    /** 이전 기록이 빠지지 않도록 활동 요약의 마지막 페이지까지 가져옵니다. */
-    suspend fun listAllActivities(apiKey: String, sessionId: String): Result<List<JulesActivity>> = collectPages { token ->
-        listActivities(apiKey, sessionId, pageToken = token).getOrThrow().let {
+    /** 이전 기록이 빠지지 않도록 활동 요약의 마지막 페이지까지 가져옵니다. `createTime` 지정 시 증분 조회합니다. */
+    suspend fun listAllActivities(
+        apiKey: String,
+        sessionId: String,
+        createTime: String? = null
+    ): Result<List<JulesActivity>> = collectPages { token ->
+        listActivities(apiKey, sessionId, pageToken = token, createTime = createTime).getOrThrow().let {
             it.activities to it.nextPageToken
         }
     }
@@ -470,7 +477,9 @@ class JulesApiClient(
         }
         if (files.isNotEmpty()) {
             val end = output.lastIndexOf("}")
-            output.insert(end, ",\"contentFiles\":" + json.encodeToString(files))
+            if (end >= 0) {
+                output.insert(end, ",\"contentFiles\":" + json.encodeToString(files))
+            }
         }
         return output.toString()
     }

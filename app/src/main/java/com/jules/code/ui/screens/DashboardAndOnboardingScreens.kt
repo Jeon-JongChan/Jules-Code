@@ -36,10 +36,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jules.code.R
+import com.jules.code.data.local.AppPreferencesStore
 import com.jules.code.data.local.CachedSessionEntity
 import com.jules.code.data.local.ApiKeyEntity
 import com.jules.code.data.local.ScheduledTemplateEntity
 import com.jules.code.data.model.parseActivityTimestamp
+import com.jules.code.domain.JulesCatalog
+import com.jules.code.domain.SessionDomainPolicy
 import com.jules.code.ui.ApiKeyUsageSummary
 import com.jules.code.ui.JulesViewModel
 import com.jules.code.ui.health.sessionStateLabel
@@ -211,7 +214,7 @@ fun ApiKeyOnboardingScreen(viewModel: JulesViewModel) {
 
                 TextButton(
                     onClick = {
-                        JulesBrowserUtils.openUrlInDefaultBrowser(context, "https://jules.google.com/settings")
+                        JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.WEB_SETTINGS_URL)
                     },
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                 ) {
@@ -243,32 +246,28 @@ fun DashboardScreen(
     val sessions by viewModel.sessions.collectAsState()
     val templates by viewModel.templates.collectAsState()
     val prefs by viewModel.preferences.collectAsState()
+    val settings by viewModel.settings.collectAsState()
     val activeKey by viewModel.activeApiKey.collectAsState()
+    val activeUsage by viewModel.activeKeyUsage.collectAsState()
     val apiKeys by viewModel.apiKeys.collectAsState()
     val apiKeyUsages by viewModel.apiKeyUsages.collectAsState()
     val apiKeySyncStatuses by viewModel.apiKeySyncStatuses.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isDemo by viewModel.isDemoMode.collectAsState()
+    val servicePhase = remember { JulesCatalog.servicePhase() }
 
-    val currentTier = remember(activeKey, prefs) {
-        val tierCode = activeKey?.planTier?.ifBlank { prefs["jules_plan_tier"] } ?: prefs["jules_plan_tier"]
-        JulesViewModel.getTierLimits(tierCode)
-    }
-    val used24h = remember(sessions) {
-        JulesViewModel.countRolling24hSessions(sessions)
-    }
-    val remainingDaily = (currentTier.dailyLimit - used24h).coerceAtLeast(0)
-    val concurrentUsed = remember(sessions) {
-        JulesViewModel.countConcurrentActiveSessions(sessions)
-    }
-    val remainingConcurrent = (currentTier.concurrentLimit - concurrentUsed).coerceAtLeast(0)
+    val currentTier = activeUsage?.tier ?: JulesCatalog.getTierLimits(activeKey?.planTier)
+    val used24h = activeUsage?.used24h ?: 0
+    val remainingDaily = activeUsage?.remainingDaily ?: currentTier.dailyLimit
+    val concurrentUsed = activeUsage?.concurrentUsed ?: 0
+    val remainingConcurrent = activeUsage?.remainingConcurrent ?: currentTier.concurrentLimit
 
     var selectedSourceName by rememberSaveable(sources) {
         mutableStateOf(sources.firstOrNull()?.name ?: "")
     }
     val selectedSource = sources.find { it.name == selectedSourceName }
     val availableBranches = remember(selectedSource) {
-        selectedSource?.branchesCsv?.split(",")?.filter { it.isNotBlank() } ?: listOf("main")
+        SessionDomainPolicy.branchList(selectedSource)
     }
     var selectedBranch by rememberSaveable(selectedSource) {
         mutableStateOf(selectedSource?.defaultBranch ?: "main")
@@ -284,12 +283,7 @@ fun DashboardScreen(
     var showTitleField by rememberSaveable { mutableStateOf(false) }
     var requireApproval by rememberSaveable { mutableStateOf(false) }
     var autoCreatePr by rememberSaveable { mutableStateOf(true) }
-    var selectedModelId by remember(prefs) {
-        mutableStateOf(prefs["jules_model_id"] ?: "GEMINI_3_1_PRO")
-    }
-    val selectedModel = remember(selectedModelId) {
-        JulesViewModel.AVAILABLE_MODELS.find { it.id == selectedModelId } ?: JulesViewModel.AVAILABLE_MODELS.first()
-    }
+    val selectedModel = settings.preferredModel
     var dashboardTab by remember { mutableIntStateOf(0) } // 0: 최근 세션, 1: 예약 작업 & 템플릿
 
     var repoDropdownExpanded by remember { mutableStateOf(false) }
@@ -299,13 +293,13 @@ fun DashboardScreen(
     var showFilePinDialog by remember { mutableStateOf(false) }
 
     val activeCount = remember(sessions) {
-        sessions.count { it.state.uppercase() in listOf("IN_PROGRESS", "PLANNING", "QUEUED") }
+        sessions.count { SessionDomainPolicy.SessionState.fromRaw(it.state).isWorking }
     }
     val approvalCount = remember(sessions) {
-        sessions.count { it.state.uppercase() in listOf("AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK") }
+        sessions.count { SessionDomainPolicy.SessionState.fromRaw(it.state).isAwaitingUser }
     }
     val completedCount = remember(sessions) {
-        sessions.count { it.state.equals("COMPLETED", ignoreCase = true) }
+        sessions.count { SessionDomainPolicy.SessionState.fromRaw(it.state) == SessionDomainPolicy.SessionState.COMPLETED }
     }
 
     val quickPrompts = listOf(
@@ -347,6 +341,18 @@ fun DashboardScreen(
             }
         }
 
+        // 공식 Jules 읽기 전용/종료 기간 비차단 안내 배너 (데모 모드 제외)
+        if (!isDemo && servicePhase != JulesCatalog.ServicePhase.ACTIVE) {
+            item {
+                JulesServiceNoticeBanner(
+                    phase = servicePhase,
+                    onOpenNotice = {
+                        JulesBrowserUtils.openUrlInDefaultBrowser(context, JulesCatalog.CHANGELOG_URL)
+                    }
+                )
+            }
+        }
+
         // 상단 API 키별 작업 소모량(Quota) & 동시 실행 슬롯 대시보드 위젯
         item {
             QuotaRemainingBanner(
@@ -362,14 +368,7 @@ fun DashboardScreen(
                 usages = apiKeyUsages,
                 syncStatuses = apiKeySyncStatuses,
                 onSwitchKey = { viewModel.switchApiKey(it) },
-                onCycleTier = {
-                    val nextTier = when (currentTier.code) {
-                        "FREE" -> "PRO"
-                        "PRO" -> "ULTRA"
-                        else -> "FREE"
-                    }
-                    viewModel.setActiveKeyTier(nextTier)
-                }
+                onCycleTier = { viewModel.cycleActiveKeyTier() }
             )
         }
 
@@ -626,7 +625,7 @@ fun DashboardScreen(
                                 expanded = modelDropdownExpanded,
                                 onDismissRequest = { modelDropdownExpanded = false }
                             ) {
-                                JulesViewModel.AVAILABLE_MODELS.forEach { m ->
+                                JulesCatalog.AVAILABLE_MODELS.forEach { m ->
                                     DropdownMenuItem(
                                         text = {
                                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -654,7 +653,7 @@ fun DashboardScreen(
                                                     }
                                                 }
                                                 Text(
-                                                    text = if (m.id == "GEMINI_3_1_PRO") {
+                                                    text = if (m.id == JulesCatalog.MODEL_GEMINI_3_1_PRO) {
                                                         stringResource(R.string.model_31_pro_desc)
                                                     } else {
                                                         stringResource(R.string.model_36_flash_desc)
@@ -665,9 +664,8 @@ fun DashboardScreen(
                                             }
                                         },
                                         onClick = {
-                                            selectedModelId = m.id
                                             insertPrompt(context.getString(R.string.prompt_model_text, m.shortName))
-                                            viewModel.updatePreference("jules_model_id", m.id)
+                                            viewModel.updatePreference(AppPreferencesStore.Keys.MODEL_ID, m.id)
                                             modelDropdownExpanded = false
                                         }
                                     )
@@ -823,11 +821,11 @@ fun DashboardScreen(
 
                     AssistChip(
                         onClick = {
-                            val repoKey = selectedSource?.let { "${it.owner}_${it.repo}".lowercase(java.util.Locale.ROOT) } ?: "repoless"
+                            val repoNotes = selectedSource?.let { AppPreferencesStore.repoNotes(prefs, it.owner, it.repo) }
                             val notes = listOf(
-                                R.string.dialog_repo_script_label to prefs["env_script_$repoKey"],
-                                R.string.dialog_repo_env_label to prefs["env_vars_$repoKey"],
-                                R.string.dialog_repo_memory_label to prefs["repo_memory_$repoKey"]
+                                R.string.dialog_repo_script_label to repoNotes?.setupScript,
+                                R.string.dialog_repo_env_label to repoNotes?.envVars,
+                                R.string.dialog_repo_memory_label to repoNotes?.memory
                             ).mapNotNull { (label, value) -> value?.takeIf { it.isNotBlank() }?.let { "${context.getString(label)}:\n$it" } }
                             insertPrompt(notes.joinToString("\n\n"))
                         },
@@ -1676,20 +1674,83 @@ fun DeleteSessionDialog(title: String, onDismiss: () -> Unit, onConfirm: () -> U
 }
 
 /**
+ * Google Jules의 읽기 전용 전환 또는 종료 일정을 비차단형으로 안내하는 배너입니다.
+ * 데모 모드와 기존 세션 기록·패치 내보내기 기능은 그대로 유지합니다.
+ */
+@Composable
+fun JulesServiceNoticeBanner(
+    phase: JulesCatalog.ServicePhase,
+    onOpenNotice: () -> Unit
+) {
+    val isSunset = phase == JulesCatalog.ServicePhase.SUNSET
+    val accent = if (isSunset) JulesDanger else JulesWarning
+    Surface(
+        color = accent.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSunset) Icons.Default.ErrorOutline else Icons.Default.Info,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(
+                        if (isSunset) R.string.service_notice_sunset_title else R.string.service_notice_readonly_title
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = accent
+                )
+            }
+            Text(
+                text = stringResource(
+                    if (isSunset) R.string.service_notice_sunset_body else R.string.service_notice_readonly_body
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = JulesTextPrimary,
+                lineHeight = 18.sp
+            )
+            TextButton(
+                onClick = onOpenNotice,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp), tint = accent)
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.service_notice_changelog_btn),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accent
+                )
+            }
+        }
+    }
+}
+
+/**
  * 상태 인디케이터 도트와 레이블을 함께 표시하는 Codex/Jules 스타일 상태 배지입니다.
  */
 @Composable
 fun StateBadge(state: String) {
-    val isAlive = when (state.uppercase()) {
-        "IN_PROGRESS", "PLANNING", "QUEUED", "AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK" -> true
-        else -> false
-    }
+    val parsedState = SessionDomainPolicy.SessionState.fromRaw(state)
+    val isAlive = parsedState.isAlive
     val label = sessionStateLabel(state)
-    val color = when (state.uppercase(java.util.Locale.ROOT)) {
-        "COMPLETED" -> JulesSuccess
-        "AWAITING_PLAN_APPROVAL", "AWAITING_USER_FEEDBACK" -> JulesWarning
-        "FAILED" -> JulesDanger
-        "IN_PROGRESS", "PLANNING", "QUEUED" -> JulesPrimary
+    val color = when {
+        parsedState == SessionDomainPolicy.SessionState.COMPLETED -> JulesSuccess
+        parsedState.isAwaitingUser -> JulesWarning
+        parsedState == SessionDomainPolicy.SessionState.FAILED -> JulesDanger
+        parsedState.isWorking -> JulesPrimary
         else -> JulesTextMuted
     }
     Surface(

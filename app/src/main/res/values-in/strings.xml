@@ -336,4 +336,9 @@ Segarkan aktivitas untuk memuatnya."</string>
     <string name="update_later">"Nanti"</string>
     <string name="update_consent_description">"Perbarui ke versi baru melalui Google Play? Ikuti petunjuk pada layar konfirmasi untuk melanjutkan."</string>
     <string name="update_restart_description">"Pembaruan telah diunduh. Mulai ulang aplikasi untuk memasangnya saat Anda siap."</string>
+    <string name="service_notice_readonly_title">"Periode Baca-Saja Jules (11 Nov – 31 Des 2026)"</string>
+    <string name="service_notice_readonly_body">"Google mengumumkan penghentian Jules. Sesi aktif berakhir pada 11 November 2026 dan layanan berjalan dalam mode baca-saja hingga 31 Desember 2026."</string>
+    <string name="service_notice_sunset_title">"Layanan Jules Berakhir (31 Des 2026)"</string>
+    <string name="service_notice_sunset_body">"Google Jules selesai dihentikan pada 31 Desember 2026. Sesi cache lokal dan mode demo tetap tersedia."</string>
+    <string name="service_notice_changelog_btn">"Lihat Pemberitahuan Resmi"</string>
 </resources>

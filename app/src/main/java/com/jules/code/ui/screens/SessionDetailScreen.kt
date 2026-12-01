@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -50,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jules.code.R
 import com.jules.code.data.model.*
+import com.jules.code.domain.JulesCatalog
+import com.jules.code.domain.SessionDomainPolicy
 import com.jules.code.ui.JulesViewModel
 import com.jules.code.ui.formatLocalTimestamp
 import com.jules.code.ui.health.healthDiagnosticTitle
@@ -118,6 +121,13 @@ fun SessionDetailScreen(
         engine = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 engine?.language = com.jules.code.ui.JulesLocaleManager.configurationLocale(context.resources.configuration)
+                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) { isSpeaking = false }
+                    @Deprecated("Deprecated in Android API")
+                    override fun onError(utteranceId: String?) { isSpeaking = false }
+                    override fun onError(utteranceId: String?, errorCode: Int) { isSpeaking = false }
+                })
             }
         }
         ttsEngine = engine
@@ -156,7 +166,7 @@ fun SessionDetailScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             val curRepoDisp = session?.repoDisplay.orEmpty()
-                            val isGithubRepo = curRepoDisp.isNotBlank() && !curRepoDisp.contains("Repoless", ignoreCase = true)
+                            val isGithubRepo = !SessionDomainPolicy.isRepoless(curRepoDisp)
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -228,7 +238,7 @@ fun SessionDetailScreen(
                         ApiKeyQuickSwitch(viewModel, onSwitch = onBack)
                         // GitHub 저장소 열기 버튼 (저장소 연동된 세션인 경우 기본 브라우저로 실행)
                         val repoDisp = session?.repoDisplay.orEmpty()
-                        val hasGithubRepo = repoDisp.isNotBlank() && !repoDisp.contains("Repoless", ignoreCase = true)
+                        val hasGithubRepo = !SessionDomainPolicy.isRepoless(repoDisp)
                         if (hasGithubRepo) {
                             IconButton(
                                 onClick = {
@@ -247,8 +257,8 @@ fun SessionDetailScreen(
                         IconButton(
                             onClick = {
                                 val webUrl = session?.url?.ifBlank { null }
-                                    ?: session?.sessionId?.let { "https://jules.google.com/session/$it" }
-                                    ?: "https://jules.google.com"
+                                    ?: session?.sessionId?.let { "${JulesCatalog.WEB_CONSOLE_URL}/session/$it" }
+                                    ?: JulesCatalog.WEB_CONSOLE_URL
                                 JulesBrowserUtils.openUrlInDefaultBrowser(context, webUrl)
                             }
                         ) {
@@ -481,7 +491,7 @@ fun SessionDetailScreen(
                     }
                 }
 
-                if (curSession.state.equals("AWAITING_PLAN_APPROVAL", ignoreCase = true)) {
+                if (SessionDomainPolicy.SessionState.fromRaw(curSession.state).isAwaitingPlanApproval) {
                     Surface(
                         color = JulesWarning.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, JulesWarning.copy(alpha = 0.45f)),
@@ -745,7 +755,7 @@ fun SessionDetailScreen(
                                 PlanDetailCard(
                                     plan = plan,
                                     canApprove = plan == allPlans.lastOrNull() && !isLoading && !deleting &&
-                                        session?.state.equals("AWAITING_PLAN_APPROVAL", ignoreCase = true),
+                                        SessionDomainPolicy.SessionState.fromRaw(session?.state).isAwaitingPlanApproval,
                                     onApprove = { session?.sessionId?.let { viewModel.approvePlan(it) } }
                                 )
                             }

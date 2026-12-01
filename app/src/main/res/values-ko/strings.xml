@@ -336,4 +336,9 @@
     <string name="update_later">"나중에"</string>
     <string name="update_consent_description">"Google Play에서 새 버전으로 업데이트할까요? 계속하려면 Google Play 확인 화면의 안내를 따르세요."</string>
     <string name="update_restart_description">"업데이트 다운로드가 완료되었습니다. 준비되면 앱을 재시작해 설치하세요."</string>
+    <string name="service_notice_readonly_title">"Jules 읽기 전용 전환 안내 (2026.11.11 ~ 12.31)"</string>
+    <string name="service_notice_readonly_body">"Google은 2026년 11월 11일 이후 Jules를 읽기 전용으로 전환하고 12월 31일 서비스를 종료합니다. 기존 세션 기록 조회와 패치 내보내기는 계속 사용할 수 있습니다."</string>
+    <string name="service_notice_sunset_title">"Jules 공식 서비스 종료 안내 (2026.12.31)"</string>
+    <string name="service_notice_sunset_body">"Google Jules 서비스는 2026년 12월 31일 종료되었습니다. 기기에 캐시된 세션 기록 조회와 데모 모드는 계속 이용할 수 있습니다."</string>
+    <string name="service_notice_changelog_btn">"공식 안내 보기"</string>
 </resources>

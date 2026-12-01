@@ -336,4 +336,9 @@ Atualize a atividade para carregar."</string>
     <string name="update_later">"Mais tarde"</string>
     <string name="update_consent_description">"Atualizar para a nova versão pelo Google Play? Siga as instruções da tela de confirmação para continuar."</string>
     <string name="update_restart_description">"O download da atualização foi concluído. Reinicie o app quando estiver pronto para instalar."</string>
+    <string name="service_notice_readonly_title">"Período somente leitura do Jules (11 nov – 31 dez 2026)"</string>
+    <string name="service_notice_readonly_body">"O Google anunciou o encerramento do Jules. As sessões ativas terminaram em 11 de novembro de 2026 e o serviço opera em modo somente leitura até 31 de dezembro de 2026."</string>
+    <string name="service_notice_sunset_title">"Serviço Jules encerrado (31 dez 2026)"</string>
+    <string name="service_notice_sunset_body">"O Google Jules concluiu o encerramento em 31 de dezembro de 2026. Sessões em cache local e o modo demonstração continuam disponíveis."</string>
+    <string name="service_notice_changelog_btn">"Ver aviso oficial"</string>
 </resources>

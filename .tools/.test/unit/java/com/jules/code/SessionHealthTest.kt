@@ -3,8 +3,8 @@ package com.jules.code
 import com.jules.code.data.model.JulesActivity
 import com.jules.code.data.model.JulesSession
 import com.jules.code.data.model.MessageEvent
+import com.jules.code.domain.SessionDomainPolicy.SessionHealthReason
 import com.jules.code.ui.JulesViewModel
-import com.jules.code.ui.JulesViewModel.Companion.SessionHealthReason
 import java.time.Instant
 import org.junit.Assert.*
 import org.junit.Test
